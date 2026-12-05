@@ -68,6 +68,8 @@ import time
 from confluent_kafka import Producer, KafkaException
 from prometheus_client import Counter, Histogram, start_http_server
 
+import tier_identity
+
 # ---------------------------------------------------------------------------
 # Configuration — environment only, same contract as dis_ingestor
 # ---------------------------------------------------------------------------
@@ -84,8 +86,9 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 # no specification text in this repository.
 ASTERIX_CONFIG_DIR = os.getenv("ASTERIX_CONFIG_DIR", "")
 
-OPENDDIL_EDGE_ID = os.getenv("OPENDDIL_EDGE_ID", "edge-01")
-OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "region-01")
+# No default: run() refuses to start when either is unset or blank (see tier_identity.py).
+OPENDDIL_EDGE_ID = os.getenv("OPENDDIL_EDGE_ID", "")
+OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "")
 
 PROMETHEUS_PORT = int(os.getenv("PROMETHEUS_PORT", "8081"))
 KAFKA_BACKOFF_MAX_S = 60
@@ -263,6 +266,7 @@ def _open_socket() -> socket.socket:
 
 
 def run() -> None:
+    tier_identity.require_tier_identity("asterix_ingestor", logger)
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
     start_http_server(PROMETHEUS_PORT)
