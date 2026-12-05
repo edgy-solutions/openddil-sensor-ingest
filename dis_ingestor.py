@@ -80,6 +80,7 @@ import assign
 import ready
 import spool as spool_mod
 import stall
+import tier_identity
 
 # ---------------------------------------------------------------------------
 # Configuration (environment variables with safe defaults)
@@ -151,8 +152,9 @@ LOG_LEVEL      = os.getenv("LOG_LEVEL",      "INFO").upper()
 # the sender to make the separation with. DIS_SITE_ID is the smallest thing
 # that restores it -- one equality test on the site field the PDU already
 # carries, no ranges, no ontology lookup, and off unless configured.
-OPENDDIL_EDGE_ID   = os.getenv("OPENDDIL_EDGE_ID",   "edge-01")
-OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "region-01")
+# No default: run() refuses to start when either is unset or blank (see tier_identity.py).
+OPENDDIL_EDGE_ID   = os.getenv("OPENDDIL_EDGE_ID",   "")
+OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "")
 
 PROMETHEUS_PORT = int(os.getenv("PROMETHEUS_PORT", "8080"))
 
@@ -1614,6 +1616,8 @@ def _open_socket() -> socket.socket:
 
 def run():
     global _producer  # noqa: PLW0603
+
+    tier_identity.require_tier_identity("dis_ingestor", logger)
 
     # Metrics AND the liveness endpoint on one server. The stall state lives
     # in-process because the component already knows its own progress; see
