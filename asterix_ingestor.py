@@ -128,7 +128,7 @@ AX_DECODE_ERRORS = Counter(
 )
 AX_UNKNOWN_CATEGORY = Counter(
     "openddil_asterix_unknown_category_total",
-    "Records whose category has no mounted definition",
+    "Non-empty data blocks the decoder returned no records for (no definition for the category)",
     ["category"],
 )
 KAFKA_PUBLISH_ERRORS = Counter(
@@ -334,18 +334,57 @@ def decode_datagram(payload: bytes, parser_cls) -> list[dict]:
     function directly against synthetic frames rather than standing up a
     socket. A datagram may carry several records; ASTERIX blocks are
     self-delimiting by the 3-byte header (CAT + 2-byte length).
+
+    Each block goes to the decoder on its own. asterix4py 1.0.6 takes the
+    category of every block from the first octet of what it is given, so a
+    whole datagram handed to it in one call is read entirely as its first
+    block's category: a leading block it has no definition for (CAT034, say)
+    hides the blocks after it, and a later block is decoded with the wrong
+    grammar. The framing is checked for the whole datagram before anything
+    is decoded, so a badly framed datagram yields no records at all.
     """
-    result = parser_cls(payload).get_result()
-    # asterix4py returns {record_no: {...}}; ordering is the wire order.
     envelopes = []
-    for idx, (_, rec) in enumerate(sorted(result.items(), key=lambda kv: str(kv[0]))):
-        cat = rec.get("cat")
-        if cat is None:
-            AX_UNKNOWN_CATEGORY.labels(category="none").inc()
+    record_no = 0
+    for cat, block in _split_blocks(payload):
+        if len(block) == 3:
+            continue  # a block with no records
+        result = parser_cls(block).get_result()
+        if not result:
+            # Records the decoder has no definition for: it skips the block.
+            AX_UNKNOWN_CATEGORY.labels(category=str(cat)).inc()
             continue
-        AX_RECORDS.labels(category=str(cat)).inc()
-        envelopes.append(_envelope(rec, idx))
+        # asterix4py returns {record_no: {...}}, numbered in wire order.
+        for _, rec in sorted(result.items(), key=lambda kv: int(kv[0])):
+            idx, record_no = record_no, record_no + 1
+            rec_cat = rec.get("cat")
+            if rec_cat is None:
+                AX_UNKNOWN_CATEGORY.labels(category="none").inc()
+                continue
+            AX_RECORDS.labels(category=str(rec_cat)).inc()
+            envelopes.append(_envelope(rec, idx))
     return envelopes
+
+
+def _split_blocks(payload: bytes) -> list[tuple[int, bytes]]:
+    """Split a datagram into (category, block) pairs, header included.
+
+    The length octets count the three header octets. Raises ValueError when
+    a header is cut short, declares less than its own three octets, or runs
+    past the end of the datagram. The message gives offsets and lengths
+    only, never the bytes.
+    """
+    blocks = []
+    p, n = 0, len(payload)
+    while p < n:
+        if n - p < 3:
+            raise ValueError(f"block header cut short at offset {p} of {n}")
+        length = int.from_bytes(payload[p + 1:p + 3], "big")
+        if length < 3 or p + length > n:
+            raise ValueError(
+                f"block at offset {p} declares length {length}; {n - p} octets remain")
+        blocks.append((payload[p], payload[p:p + length]))
+        p += length
+    return blocks
 
 
 def _open_socket() -> socket.socket:
