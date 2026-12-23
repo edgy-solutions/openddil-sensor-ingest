@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,6 +66,17 @@ def test_require_returns_pair(caplog):
     assert not [r for r in caplog.records if r.levelno == logging.CRITICAL]
 
 
+def _is_stripped_getenv_empty(node: ast.AST, name: str) -> bool:
+    """`os.getenv(name, "").strip()`: no default, and trimmed as the check trims."""
+    return (
+        isinstance(node, ast.Call)
+        and not node.args and not node.keywords
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "strip"
+        and _is_getenv_empty(node.func.value, name)
+    )
+
+
 def _is_getenv_empty(node: ast.AST, name: str) -> bool:
     return (
         isinstance(node, ast.Call)
@@ -88,7 +101,7 @@ def test_ingestor_source(fname):
             and any(isinstance(t, ast.Name) and t.id == var for t in n.targets)
         ]
         assert len(assigns) == 1, var
-        assert _is_getenv_empty(assigns[0].value, var), var
+        assert _is_stripped_getenv_empty(assigns[0].value, var), var
 
     runs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run"]
     assert len(runs) == 1
@@ -99,7 +112,75 @@ def test_ingestor_source(fname):
         body = body[1:]
     body = [n for n in body if not isinstance(n, ast.Global)]
     first = body[0]
-    assert isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+    # The first statement both runs the check and keeps its trimmed result:
+    # `OPENDDIL_EDGE_ID, OPENDDIL_REGION_ID = tier_identity.require_tier_identity(...)`.
+    assert isinstance(first, ast.Assign) and isinstance(first.value, ast.Call)
     func = first.value.func
     assert isinstance(func, ast.Attribute) and func.attr == "require_tier_identity"
     assert isinstance(func.value, ast.Name) and func.value.id == "tier_identity"
+    assert len(first.targets) == 1 and isinstance(first.targets[0], ast.Tuple)
+    assert [e.id for e in first.targets[0].elts] == [EDGE_VAR, REGION_VAR]
+    declared = {name for n in runs[0].body if isinstance(n, ast.Global) for name in n.names}
+    assert {EDGE_VAR, REGION_VAR} <= declared
+
+
+@pytest.mark.parametrize("module, needs", [
+    ("dis_ingestor", ("opendis", "confluent_kafka", "prometheus_client")),
+    ("asterix_ingestor", ("asterix4py", "confluent_kafka", "prometheus_client")),
+])
+def test_padded_identity_is_stamped_trimmed(module, needs):
+    """A padded value passes the check, so the records must carry it trimmed.
+    Imported in a child process: the constants are read at import."""
+    for dep in needs:
+        pytest.importorskip(dep)
+    env = dict(os.environ)
+    env[EDGE_VAR], env[REGION_VAR] = "  e1 ", "\tr1\n"
+    code = (f"import {module} as m; "
+            "print(repr((m.OPENDDIL_EDGE_ID, m.OPENDDIL_REGION_ID)))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=_ROOT, env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == repr(("e1", "r1"))
+
+
+# Run in a child: every bind is made to announce itself and fail, so no port
+# is ever opened by this test.
+_NO_BIND_CHILD = """
+import socket, sys
+def _bind(self, *a, **k):
+    print("BIND", flush=True)
+    raise OSError("bind refused by the test")
+socket.socket.bind = _bind
+import {module} as m
+try:
+    m.run()
+except SystemExit as exc:
+    print("exit", exc.code, flush=True)
+except BaseException as exc:
+    print("raised", type(exc).__name__, flush=True)
+"""
+
+
+def _run_without_binding(module, edge, region):
+    env = dict(os.environ)
+    env[EDGE_VAR], env[REGION_VAR] = edge, region
+    out = subprocess.run(
+        [sys.executable, "-c", _NO_BIND_CHILD.format(module=module)],
+        cwd=_ROOT, env=env, capture_output=True, text=True, timeout=60)
+    return out.stdout.split("\n"), out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("module, needs", [
+    ("dis_ingestor", ("opendis", "confluent_kafka", "prometheus_client")),
+    ("asterix_ingestor", ("asterix4py", "confluent_kafka", "prometheus_client")),
+])
+def test_run_exits_before_any_bind_without_a_tier_identity(module, needs):
+    for dep in needs:
+        pytest.importorskip(dep)
+    lines, err = _run_without_binding(module, "  ", "")
+    assert "exit 1" in lines, err
+    assert "BIND" not in lines, err
+    # The same child with an identity does reach a bind, so the check above
+    # would see one.
+    lines, err = _run_without_binding(module, "e1", "r1")
+    assert "BIND" in lines, err

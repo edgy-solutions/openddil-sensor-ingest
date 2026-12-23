@@ -87,8 +87,10 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 ASTERIX_CONFIG_DIR = os.getenv("ASTERIX_CONFIG_DIR", "")
 
 # No default: run() refuses to start when either is unset or blank (see tier_identity.py).
-OPENDDIL_EDGE_ID = os.getenv("OPENDDIL_EDGE_ID", "")
-OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "")
+# Trimmed here, as the check trims, so every stamped record carries the same
+# text the check accepted.
+OPENDDIL_EDGE_ID = os.getenv("OPENDDIL_EDGE_ID", "").strip()
+OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "").strip()
 
 PROMETHEUS_PORT = int(os.getenv("PROMETHEUS_PORT", "8081"))
 KAFKA_BACKOFF_MAX_S = 60
@@ -266,7 +268,11 @@ def _open_socket() -> socket.socket:
 
 
 def run() -> None:
-    tier_identity.require_tier_identity("asterix_ingestor", logger)
+    global OPENDDIL_EDGE_ID, OPENDDIL_REGION_ID  # noqa: PLW0603
+
+    # The checked, trimmed pair is the one the records are stamped with.
+    OPENDDIL_EDGE_ID, OPENDDIL_REGION_ID = tier_identity.require_tier_identity(
+        "asterix_ingestor", logger)
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
     start_http_server(PROMETHEUS_PORT)
