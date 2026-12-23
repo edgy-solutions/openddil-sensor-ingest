@@ -141,3 +141,46 @@ def test_padded_identity_is_stamped_trimmed(module, needs):
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip().splitlines()[-1] == repr(("e1", "r1"))
+
+
+# Run in a child: every bind is made to announce itself and fail, so no port
+# is ever opened by this test.
+_NO_BIND_CHILD = """
+import socket, sys
+def _bind(self, *a, **k):
+    print("BIND", flush=True)
+    raise OSError("bind refused by the test")
+socket.socket.bind = _bind
+import {module} as m
+try:
+    m.run()
+except SystemExit as exc:
+    print("exit", exc.code, flush=True)
+except BaseException as exc:
+    print("raised", type(exc).__name__, flush=True)
+"""
+
+
+def _run_without_binding(module, edge, region):
+    env = dict(os.environ)
+    env[EDGE_VAR], env[REGION_VAR] = edge, region
+    out = subprocess.run(
+        [sys.executable, "-c", _NO_BIND_CHILD.format(module=module)],
+        cwd=_ROOT, env=env, capture_output=True, text=True, timeout=60)
+    return out.stdout.split("\n"), out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("module, needs", [
+    ("dis_ingestor", ("opendis", "confluent_kafka", "prometheus_client")),
+    ("asterix_ingestor", ("asterix4py", "confluent_kafka", "prometheus_client")),
+])
+def test_run_exits_before_any_bind_without_a_tier_identity(module, needs):
+    for dep in needs:
+        pytest.importorskip(dep)
+    lines, err = _run_without_binding(module, "  ", "")
+    assert "exit 1" in lines, err
+    assert "BIND" not in lines, err
+    # The same child with an identity does reach a bind, so the check above
+    # would see one.
+    lines, err = _run_without_binding(module, "e1", "r1")
+    assert "BIND" in lines, err
