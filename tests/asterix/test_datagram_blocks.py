@@ -46,6 +46,11 @@ def _unknown(cat: str) -> float:
         "openddil_asterix_unknown_category_total", {"category": cat}) or 0.0
 
 
+def _decoded(cat: str) -> float:
+    return REGISTRY.get_sample_value(
+        "openddil_asterix_records_decoded_total", {"category": cat}) or 0.0
+
+
 class DatagramBlocks(unittest.TestCase):
     def setUp(self):
         _Parser.calls = []
@@ -99,6 +104,27 @@ class DatagramBlocks(unittest.TestCase):
                     asterix_ingestor.decode_datagram(payload, _Parser)
                 self.assertEqual(_Parser.calls, [], "nothing is decoded from a badly framed datagram")
                 self.assertIn("offset", str(cm.exception))
+
+    def test_a_decoder_error_on_a_later_block_counts_nothing(self):
+        # The listener drops the whole datagram when decode_datagram raises,
+        # so the records of the blocks before the error are never published
+        # and must not be counted as decoded, nor the unknown block as skipped.
+        class _Raising(_Parser):
+            def __init__(self, payload: bytes):
+                if payload[0] == 99:
+                    raise RuntimeError("decoder failed")
+                super().__init__(payload)
+
+        before = (_decoded("62"), _unknown("34"))
+        payload = _block(34, b"\x01") + _block(62, b"\x07\x08") + _block(99, b"\x01")
+        with self.assertRaises(RuntimeError):
+            asterix_ingestor.decode_datagram(payload, _Raising)
+        self.assertEqual((_decoded("62"), _unknown("34")), before)
+
+    def test_a_whole_datagram_counts_its_records_and_skipped_blocks(self):
+        before = (_decoded("62"), _unknown("34"))
+        asterix_ingestor.decode_datagram(_block(34, b"\x01") + _block(62, b"\x07\x08"), _Parser)
+        self.assertEqual((_decoded("62"), _unknown("34")), (before[0] + 2, before[1] + 1))
 
 
 @unittest.skipUnless(importlib.util.find_spec("asterix4py"), "asterix4py not installed")

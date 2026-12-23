@@ -119,7 +119,7 @@ AX_DATAGRAMS = Counter(
 )
 AX_RECORDS = Counter(
     "openddil_asterix_records_decoded_total",
-    "ASTERIX records successfully decoded",
+    "ASTERIX records decoded, by record category, counted only once their whole datagram has decoded",
     ["category"],
 )
 AX_DECODE_ERRORS = Counter(
@@ -128,7 +128,9 @@ AX_DECODE_ERRORS = Counter(
 )
 AX_UNKNOWN_CATEGORY = Counter(
     "openddil_asterix_unknown_category_total",
-    "Non-empty data blocks the decoder returned no records for (no definition for the category)",
+    "Non-empty data blocks the decoder returned no records for, by block category (no definition for the category,"
+    " or a body it could not read), and decoded records with no category, under \"none\"; counted only once the"
+    " whole datagram has decoded",
     ["category"],
 )
 KAFKA_PUBLISH_ERRORS = Counter(
@@ -342,26 +344,37 @@ def decode_datagram(payload: bytes, parser_cls) -> list[dict]:
     hides the blocks after it, and a later block is decoded with the wrong
     grammar. The framing is checked for the whole datagram before anything
     is decoded, so a badly framed datagram yields no records at all.
+
+    The counters move only once the whole datagram has decoded. A decoder
+    error on a later block raises out of here with nothing counted, so the
+    decoded-records counter never counts records that are then dropped with
+    the datagram.
     """
     envelopes = []
     record_no = 0
+    decoded: dict[str, int] = {}
+    unknown: dict[str, int] = {}
     for cat, block in _split_blocks(payload):
         if len(block) == 3:
             continue  # a block with no records
         result = parser_cls(block).get_result()
         if not result:
             # Records the decoder has no definition for: it skips the block.
-            AX_UNKNOWN_CATEGORY.labels(category=str(cat)).inc()
+            unknown[str(cat)] = unknown.get(str(cat), 0) + 1
             continue
         # asterix4py returns {record_no: {...}}, numbered in wire order.
         for _, rec in sorted(result.items(), key=lambda kv: int(kv[0])):
             idx, record_no = record_no, record_no + 1
             rec_cat = rec.get("cat")
             if rec_cat is None:
-                AX_UNKNOWN_CATEGORY.labels(category="none").inc()
+                unknown["none"] = unknown.get("none", 0) + 1
                 continue
-            AX_RECORDS.labels(category=str(rec_cat)).inc()
             envelopes.append(_envelope(rec, idx))
+            decoded[str(rec_cat)] = decoded.get(str(rec_cat), 0) + 1
+    for label, n in unknown.items():
+        AX_UNKNOWN_CATEGORY.labels(category=label).inc(n)
+    for label, n in decoded.items():
+        AX_RECORDS.labels(category=label).inc(n)
     return envelopes
 
 
