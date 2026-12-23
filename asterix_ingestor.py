@@ -51,6 +51,11 @@ file's job nor Bloblang's (ADR-0013: no math in the mapping). CAT062 system
 tracks carry WGS-84 directly (I062/105) and are therefore the category that
 maps cleanly today. CAT048 is decoded and published; its position mapping is
 deliberately unresolved rather than approximated.
+
+FAILURE POLICY: this decoder has no spool. A delivery failure that reaches the
+callback is a lost record and, in practice, a broker that has refused writes
+for the whole message timeout. The process exits (code 70) so the pod
+restarts and the failure is visible; a fatal client error takes the same exit.
 =============================================================================
 """
 
@@ -65,7 +70,7 @@ import sys
 import threading
 import time
 
-from confluent_kafka import Producer, KafkaException
+from confluent_kafka import Producer, KafkaError, KafkaException
 from prometheus_client import Counter, Histogram, start_http_server
 
 # ---------------------------------------------------------------------------
@@ -123,6 +128,10 @@ KAFKA_PUBLISH_ERRORS = Counter(
     "openddil_asterix_kafka_publish_errors_total",
     "Kafka delivery failures",
 )
+KAFKA_CLIENT_ERRORS = Counter(
+    "openddil_asterix_kafka_client_errors_total",
+    "Kafka client errors reported by the error callback, fatal or not",
+)
 KAFKA_PUBLISH_LATENCY = Histogram(
     "openddil_asterix_kafka_publish_seconds",
     "Time to hand a record to the producer",
@@ -139,8 +148,47 @@ def _handle_sigterm(signum, frame):  # noqa: ANN001
     _shutdown.set()
 
 
+def _exit_process(code: int) -> None:
+    """Hard exit. A seam so tests can observe it without dying."""
+    os._exit(code)   # EX_SOFTWARE is 70
+
+
+def _is_fatal(err) -> bool:  # noqa: ANN001
+    """True when the producer instance can never publish again.
+
+    librdkafka reports fatal either through the error's own fatal() flag or
+    by returning code _FATAL ("Local: Fatal error") from later calls, and the
+    flag is not reliably set on those later errors -- so test both.
+    """
+    if err is None:
+        return False
+    if callable(getattr(err, "fatal", None)) and err.fatal():
+        return True
+    return err.code() == KafkaError._FATAL
+
+
+def _die_if_fatal(err, where: str) -> bool:  # noqa: ANN001
+    if not _is_fatal(err):
+        return False
+    logger.critical(
+        "FATAL Kafka producer state (%s, seen in %s) -- the producer cannot "
+        "publish again. Exiting so the pod restarts; staying up "
+        "would keep decoding into a dead client.", err, where)
+    # Flush is pointless on a fatal producer and would block the exit.
+    _exit_process(70)
+    return True
+
+
+def _error_cb(err) -> None:  # noqa: ANN001
+    KAFKA_CLIENT_ERRORS.inc()
+    if _die_if_fatal(err, "error_cb"):
+        return
+    logger.warning("Kafka client error: %s", err)
+
+
 def _build_producer() -> Producer:
     conf = {
+        "error_cb": _error_cb,
         "bootstrap.servers": KAFKA_BROKERS,
         "acks": "all",
         "linger.ms": 20,
@@ -165,9 +213,19 @@ def _build_producer() -> Producer:
 
 
 def _on_delivery(err, msg):  # noqa: ANN001
+    """Count and log a failed delivery, then exit.
+
+    This decoder has no spool, so a delivery failure that reaches the callback
+    is a lost record and, in practice, a broker that has refused writes for the
+    whole message timeout. Staying up hides it; exit so the pod restarts.
+    """
     if err is not None:
         KAFKA_PUBLISH_ERRORS.inc()
         logger.error("Kafka delivery failed: %s", err)
+        logger.critical(
+            "Record not delivered after the client's retries; the decoder "
+            "exits so the pod restarts.")
+        _exit_process(70)
 
 
 # ---------------------------------------------------------------------------
