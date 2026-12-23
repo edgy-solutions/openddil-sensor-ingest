@@ -153,8 +153,10 @@ LOG_LEVEL      = os.getenv("LOG_LEVEL",      "INFO").upper()
 # that restores it -- one equality test on the site field the PDU already
 # carries, no ranges, no ontology lookup, and off unless configured.
 # No default: run() refuses to start when either is unset or blank (see tier_identity.py).
-OPENDDIL_EDGE_ID   = os.getenv("OPENDDIL_EDGE_ID",   "")
-OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "")
+# Trimmed here, as the check trims, so the assignment rules built at import and
+# every stamped record carry the same text the check accepted.
+OPENDDIL_EDGE_ID   = os.getenv("OPENDDIL_EDGE_ID",   "").strip()
+OPENDDIL_REGION_ID = os.getenv("OPENDDIL_REGION_ID", "").strip()
 
 PROMETHEUS_PORT = int(os.getenv("PROMETHEUS_PORT", "8080"))
 
@@ -1615,9 +1617,11 @@ def _open_socket() -> socket.socket:
 
 
 def run():
-    global _producer  # noqa: PLW0603
+    global _producer, OPENDDIL_EDGE_ID, OPENDDIL_REGION_ID  # noqa: PLW0603
 
-    tier_identity.require_tier_identity("dis_ingestor", logger)
+    # The checked, trimmed pair is the one the records are stamped with.
+    OPENDDIL_EDGE_ID, OPENDDIL_REGION_ID = tier_identity.require_tier_identity(
+        "dis_ingestor", logger)
 
     # Metrics AND the liveness endpoint on one server. The stall state lives
     # in-process because the component already knows its own progress; see
