@@ -76,6 +76,25 @@ def test_the_default_bound_is_256():
     assert snap.overflow == {NOT_DECLARED: 44}
 
 
+def test_256_pairs_fit_with_no_overflow_and_the_257th_overflows_by_one():
+    t = sources.SourceTable()
+    for app in range(256):
+        t.observe(1, app, 1.0)
+    snap = t.snapshot()
+    assert len(snap.rows) == 256
+    assert snap.overflow == {NOT_DECLARED: 0}
+    t.observe(1, 256, 2.0)
+    snap = t.snapshot()
+    assert len(snap.rows) == 256
+    assert snap.overflow == {NOT_DECLARED: 1}
+    assert (1, 256) not in {(r.site, r.app) for r in snap.rows}
+    # A pair that holds a row still counts with the table full.
+    t.observe(1, 255, 3.0)
+    snap = t.snapshot()
+    assert snap.overflow == {NOT_DECLARED: 1}
+    assert snap.rows[-1] == sources.SourceRow(1, 255, 1.0, 3.0, 2, NOT_DECLARED)
+
+
 def test_a_pair_with_no_room_is_counted_as_overflow_and_gets_no_row():
     t = sources.SourceTable(max_sources=2)
     t.observe(1, 1, 1.0)

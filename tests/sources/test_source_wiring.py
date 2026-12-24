@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 pytest.importorskip("opendis")
+from opendis.dis7 import DetonationPdu  # noqa: E402
 from prometheus_client import REGISTRY, generate_latest  # noqa: E402
 from prometheus_client.parser import text_string_to_metric_families  # noqa: E402
 
@@ -61,6 +62,13 @@ def _stub(field: str, site: int, app: int):
     return SimpleNamespace(**{field: SimpleNamespace(siteID=site, applicationID=app, entityID=1)})
 
 
+def _detonation_pdu(firing: tuple[int, int, int], target: tuple[int, int, int]) -> DetonationPdu:
+    pdu = DetonationPdu()
+    pdu.firingEntityID = _pdus._entity_id(*firing)
+    pdu.targetEntityID = _pdus._entity_id(*target)
+    return pdu
+
+
 # Each path, a PDU whose KEY entity id is (1, 21) and whose other entity id,
 # where it has one, is (1, 99): a path keyed on the wrong field counts 1:99.
 PATHS = {
@@ -74,6 +82,9 @@ PATHS = {
         _pdus._remove_entity_pdu((1, 99, 9), (1, 21, 5)), site_id, admitted),
     "fire": lambda site_id, admitted: dis_ingestor._accept_effector(
         _pdus._fire_pdu((1, 21, 5), (1, 99, 9)), site_id, admitted),
+    # Fire and detonation share one accept function, keyed on the firing id.
+    "detonation": lambda site_id, admitted: dis_ingestor._accept_effector(
+        _detonation_pdu((1, 21, 5), (1, 99, 9)), site_id, admitted),
     "event_report": lambda site_id, admitted: dis_ingestor._accept_event_report(
         _pdus._event_report_pdu((1, 21, 5), (1, 99, 9)), site_id, admitted),
     "resupply": lambda site_id, admitted: dis_ingestor._accept_resupply_received(
@@ -117,6 +128,18 @@ def test_a_source_the_admit_list_then_drops_was_counted_first(path):
     with _table():
         assert PATHS[path](1, frozenset({"dis:1:50:1"})) is False
         assert _rows()[(1, 21)].count == 1
+
+
+def test_the_seven_accept_functions_are_the_ones_named_here():
+    """Eight kinds of input reach the source rule through seven accept
+    functions: fire and detonation share _accept_effector."""
+    assert sorted(PATHS) == ["data", "detonation", "emission", "entity_state", "event_report",
+                             "fire", "remove_entity", "resupply"]
+    with _table():
+        assert PATHS["fire"](None, None) is True
+        assert PATHS["detonation"](None, None) is True
+        rows = _rows()
+    assert sorted(rows) == [(1, 21)] and rows[(1, 21)].count == 2
 
 
 def test_the_time_stored_is_the_wall_clock():
@@ -289,6 +312,20 @@ def test_an_empty_table_still_serves_its_families_and_no_source_series():
     assert got["dis_source_table_overflow"] == {_labels(declared=NOT_DECLARED): 0.0}
     for name in FAMILIES:
         assert text.count(f"# HELP {name}") == 1
+
+
+def test_at_the_default_bound_256_sources_are_served_and_the_257th_is_overflow():
+    with _table():
+        for app in range(256):
+            dis_ingestor._source_dropped(SimpleNamespace(siteID=3, applicationID=app))
+        got, _text = _scrape()
+        assert len(got["dis_source_pdus"]) == 256
+        assert got["dis_source_table_overflow"] == {_labels(declared=NOT_DECLARED): 0.0}
+        dis_ingestor._source_dropped(SimpleNamespace(siteID=3, applicationID=256))
+        got, _text = _scrape()
+    assert len(got["dis_source_pdus"]) == 256
+    assert _labels(source="3:256", declared=NOT_DECLARED) not in got["dis_source_pdus"]
+    assert got["dis_source_table_overflow"] == {_labels(declared=NOT_DECLARED): 1.0}
 
 
 def test_a_full_table_serves_at_most_its_bound_in_source_series():
