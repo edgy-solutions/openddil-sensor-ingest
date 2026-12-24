@@ -51,6 +51,18 @@ file's job nor Bloblang's (ADR-0013: no math in the mapping). CAT062 system
 tracks carry WGS-84 directly (I062/105) and are therefore the category that
 maps cleanly today. CAT048 is decoded and published; its position mapping is
 deliberately unresolved rather than approximated.
+
+FAILURE POLICY: this decoder has no spool. A delivery failure that reaches the
+callback is a lost record and, in practice, a broker that has refused writes
+for the whole message timeout. The process exits (code 70) so the pod
+restarts and the failure is visible; a fatal client error takes the same exit.
+The exit is immediate and flushes nothing, so every record the client still
+holds (queued, in flight, or waiting for its delivery report) is lost with it
+and is not counted by any metric, and the counters reset when the pod
+restarts. The exit's log line gives the client's own count of the records it
+still holds at that moment, so the loss is recorded somewhere that survives;
+the line says that this is the client's count and not an exact count of the
+loss.
 =============================================================================
 """
 
@@ -65,7 +77,7 @@ import sys
 import threading
 import time
 
-from confluent_kafka import Producer, KafkaException
+from confluent_kafka import Producer, KafkaError, KafkaException
 from prometheus_client import Counter, Histogram, start_http_server
 
 # ---------------------------------------------------------------------------
@@ -123,12 +135,19 @@ KAFKA_PUBLISH_ERRORS = Counter(
     "openddil_asterix_kafka_publish_errors_total",
     "Kafka delivery failures",
 )
+KAFKA_CLIENT_ERRORS = Counter(
+    "openddil_asterix_kafka_client_errors_total",
+    "Kafka client errors reported by the error callback, fatal or not",
+)
 KAFKA_PUBLISH_LATENCY = Histogram(
     "openddil_asterix_kafka_publish_seconds",
     "Time to hand a record to the producer",
 )
 
 _shutdown = threading.Event()
+# The live producer, set by run(), so an exit from a callback can say how many
+# records the client still holds.
+_producer: Producer | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -139,8 +158,70 @@ def _handle_sigterm(signum, frame):  # noqa: ANN001
     _shutdown.set()
 
 
+def _exit_process(code: int) -> None:
+    """Hard exit. A seam so tests can observe it without dying."""
+    os._exit(code)   # EX_SOFTWARE is 70
+
+
+def _is_fatal(err) -> bool:  # noqa: ANN001
+    """True when the producer instance can never publish again.
+
+    librdkafka reports fatal either through the error's own fatal() flag or
+    by returning code _FATAL ("Local: Fatal error") from later calls, and the
+    flag is not reliably set on those later errors -- so test both.
+    """
+    if err is None:
+        return False
+    if callable(getattr(err, "fatal", None)) and err.fatal():
+        return True
+    return err.code() == KafkaError._FATAL
+
+
+# The end of both exit lines. The number is the client's own count of the
+# records it still holds, not an exact count of the records the exit loses,
+# and the line says so itself.
+_HELD_LINE = ("Records still held by the client, by its own count and not an "
+              "exact count of the loss, lost with this exit: %s")
+
+
+def _held_count() -> str:
+    """How many records the client still holds, as len() of the producer
+    reports it (queued, in flight, or waiting for a delivery report), for the
+    exit's log line. "unknown" before run() has a producer or if the client
+    cannot say. It is the client's own count at that moment, not an exact
+    count of the records the exit loses."""
+    producer = _producer
+    if producer is None:
+        return "unknown"
+    try:
+        return str(int(len(producer)))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _die_if_fatal(err, where: str) -> bool:  # noqa: ANN001
+    if not _is_fatal(err):
+        return False
+    logger.critical(
+        "FATAL Kafka producer state (%s, seen in %s) -- the producer cannot "
+        "publish again. Exiting so the pod restarts; staying up "
+        "would keep decoding into a dead client. " + _HELD_LINE,
+        err, where, _held_count())
+    # Flush is pointless on a fatal producer and would block the exit.
+    _exit_process(70)
+    return True
+
+
+def _error_cb(err) -> None:  # noqa: ANN001
+    KAFKA_CLIENT_ERRORS.inc()
+    if _die_if_fatal(err, "error_cb"):
+        return
+    logger.warning("Kafka client error: %s", err)
+
+
 def _build_producer() -> Producer:
     conf = {
+        "error_cb": _error_cb,
         "bootstrap.servers": KAFKA_BROKERS,
         "acks": "all",
         "linger.ms": 20,
@@ -165,9 +246,30 @@ def _build_producer() -> Producer:
 
 
 def _on_delivery(err, msg):  # noqa: ANN001
+    """Count and log a failed delivery, then exit.
+
+    This decoder has no spool, so a delivery failure that reaches the callback
+    is a lost record and, in practice, a broker that has refused writes for the
+    whole message timeout. Staying up hides it; exit so the pod restarts.
+
+    The exit flushes nothing, so every other record the client still holds is
+    lost too, uncounted by any metric. The critical line gives the client's
+    own count of them, which is not an exact count of the loss.
+
+    No flush is tried here, for two reasons. This callback runs inside the
+    client's own poll() or flush() call, so a flush from here would call back
+    into the client from inside it. And the broker has just refused this
+    record for the whole message timeout, so the records behind it would most
+    likely wait out a flush's timeout and be lost all the same, with the exit
+    only delayed.
+    """
     if err is not None:
         KAFKA_PUBLISH_ERRORS.inc()
         logger.error("Kafka delivery failed: %s", err)
+        logger.critical(
+            "Record not delivered after the client's retries; the decoder "
+            "exits so the pod restarts. " + _HELD_LINE, _held_count())
+        _exit_process(70)
 
 
 # ---------------------------------------------------------------------------
@@ -272,8 +374,10 @@ def run() -> None:
     else:
         logger.info("ASTERIX definitions: decoder defaults (no mount configured)")
 
+    global _producer
     parser_cls = _make_parser()
     producer = _build_producer()
+    _producer = producer
     sock = _open_socket()
     logger.info("Listening for ASTERIX on udp://%s:%d", UDP_HOST, UDP_PORT)
 
