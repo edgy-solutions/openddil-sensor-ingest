@@ -56,6 +56,11 @@ FAILURE POLICY: this decoder has no spool. A delivery failure that reaches the
 callback is a lost record and, in practice, a broker that has refused writes
 for the whole message timeout. The process exits (code 70) so the pod
 restarts and the failure is visible; a fatal client error takes the same exit.
+The exit is immediate and flushes nothing, so every record the client still
+holds (queued, in flight, or waiting for its delivery report) is lost with it
+and is not counted by any metric, and the counters reset when the pod
+restarts. The exit's log line gives the client's own count of the records it
+still holds at that moment, so the loss is recorded somewhere that survives.
 =============================================================================
 """
 
@@ -138,6 +143,9 @@ KAFKA_PUBLISH_LATENCY = Histogram(
 )
 
 _shutdown = threading.Event()
+# The live producer, set by run(), so an exit from a callback can say how many
+# records the client still holds.
+_producer: Producer | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -167,13 +175,29 @@ def _is_fatal(err) -> bool:  # noqa: ANN001
     return err.code() == KafkaError._FATAL
 
 
+def _held_count() -> str:
+    """How many records the client still holds, as len() of the producer
+    reports it (queued, in flight, or waiting for a delivery report), for the
+    exit's log line. "unknown" before run() has a producer or if the client
+    cannot say. It is the client's own count at that moment, not an exact
+    count of the records the exit loses."""
+    producer = _producer
+    if producer is None:
+        return "unknown"
+    try:
+        return str(int(len(producer)))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
 def _die_if_fatal(err, where: str) -> bool:  # noqa: ANN001
     if not _is_fatal(err):
         return False
     logger.critical(
         "FATAL Kafka producer state (%s, seen in %s) -- the producer cannot "
         "publish again. Exiting so the pod restarts; staying up "
-        "would keep decoding into a dead client.", err, where)
+        "would keep decoding into a dead client. Records still held by the "
+        "client, lost with this exit: %s", err, where, _held_count())
     # Flush is pointless on a fatal producer and would block the exit.
     _exit_process(70)
     return True
@@ -218,13 +242,18 @@ def _on_delivery(err, msg):  # noqa: ANN001
     This decoder has no spool, so a delivery failure that reaches the callback
     is a lost record and, in practice, a broker that has refused writes for the
     whole message timeout. Staying up hides it; exit so the pod restarts.
+
+    The exit flushes nothing, so every other record the client still holds is
+    lost too, uncounted by any metric. The critical line gives the client's
+    count of them.
     """
     if err is not None:
         KAFKA_PUBLISH_ERRORS.inc()
         logger.error("Kafka delivery failed: %s", err)
         logger.critical(
             "Record not delivered after the client's retries; the decoder "
-            "exits so the pod restarts.")
+            "exits so the pod restarts. Records still held by the client, "
+            "lost with this exit: %s", _held_count())
         _exit_process(70)
 
 
@@ -330,8 +359,10 @@ def run() -> None:
     else:
         logger.info("ASTERIX definitions: decoder defaults (no mount configured)")
 
+    global _producer
     parser_cls = _make_parser()
     producer = _build_producer()
+    _producer = producer
     sock = _open_socket()
     logger.info("Listening for ASTERIX on udp://%s:%d", UDP_HOST, UDP_PORT)
 
