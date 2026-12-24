@@ -100,6 +100,9 @@ class RunExitsOnDeliveryFailure(_Base):
         ex.assert_called_once_with(70)
         self.assertTrue(
             any("lost with this exit: 4" in line for line in logs.output), logs.output)
+        self.assertTrue(
+            any("by its own count and not an exact count of the loss, lost with this exit: 4"
+                in line for line in logs.output), logs.output)
 
 
 class ErrorCallbackTests(_Base):
@@ -128,6 +131,9 @@ class ErrorCallbackTests(_Base):
             asterix_ingestor._error_cb(KafkaError(KafkaError._FATAL, fatal=True))
         self.assertTrue(
             any("lost with this exit: 7" in line for line in logs.output), logs.output)
+        self.assertTrue(
+            any("by its own count and not an exact count of the loss, lost with this exit: 7"
+                in line for line in logs.output), logs.output)
 
     def test_transient_counts_without_exit(self):
         before = self._count()
@@ -152,6 +158,9 @@ class DeliveryCallbackTests(_Base):
         ex.assert_called_once_with(70)
         self.assertTrue(
             any("lost with this exit: 12" in line for line in logs.output), logs.output)
+        self.assertTrue(
+            any("by its own count and not an exact count of the loss, lost with this exit: 12"
+                in line for line in logs.output), logs.output)
 
     def test_held_count_is_unknown_without_a_producer_or_a_length(self):
         self.assertEqual(asterix_ingestor._held_count(), "unknown")

@@ -60,7 +60,9 @@ The exit is immediate and flushes nothing, so every record the client still
 holds (queued, in flight, or waiting for its delivery report) is lost with it
 and is not counted by any metric, and the counters reset when the pod
 restarts. The exit's log line gives the client's own count of the records it
-still holds at that moment, so the loss is recorded somewhere that survives.
+still holds at that moment, so the loss is recorded somewhere that survives;
+the line says that this is the client's count and not an exact count of the
+loss.
 =============================================================================
 """
 
@@ -175,6 +177,13 @@ def _is_fatal(err) -> bool:  # noqa: ANN001
     return err.code() == KafkaError._FATAL
 
 
+# The end of both exit lines. The number is the client's own count of the
+# records it still holds, not an exact count of the records the exit loses,
+# and the line says so itself.
+_HELD_LINE = ("Records still held by the client, by its own count and not an "
+              "exact count of the loss, lost with this exit: %s")
+
+
 def _held_count() -> str:
     """How many records the client still holds, as len() of the producer
     reports it (queued, in flight, or waiting for a delivery report), for the
@@ -196,8 +205,8 @@ def _die_if_fatal(err, where: str) -> bool:  # noqa: ANN001
     logger.critical(
         "FATAL Kafka producer state (%s, seen in %s) -- the producer cannot "
         "publish again. Exiting so the pod restarts; staying up "
-        "would keep decoding into a dead client. Records still held by the "
-        "client, lost with this exit: %s", err, where, _held_count())
+        "would keep decoding into a dead client. " + _HELD_LINE,
+        err, where, _held_count())
     # Flush is pointless on a fatal producer and would block the exit.
     _exit_process(70)
     return True
@@ -245,15 +254,21 @@ def _on_delivery(err, msg):  # noqa: ANN001
 
     The exit flushes nothing, so every other record the client still holds is
     lost too, uncounted by any metric. The critical line gives the client's
-    count of them.
+    own count of them, which is not an exact count of the loss.
+
+    No flush is tried here, for two reasons. This callback runs inside the
+    client's own poll() or flush() call, so a flush from here would call back
+    into the client from inside it. And the broker has just refused this
+    record for the whole message timeout, so the records behind it would most
+    likely wait out a flush's timeout and be lost all the same, with the exit
+    only delayed.
     """
     if err is not None:
         KAFKA_PUBLISH_ERRORS.inc()
         logger.error("Kafka delivery failed: %s", err)
         logger.critical(
             "Record not delivered after the client's retries; the decoder "
-            "exits so the pod restarts. Records still held by the client, "
-            "lost with this exit: %s", _held_count())
+            "exits so the pod restarts. " + _HELD_LINE, _held_count())
         _exit_process(70)
 
 
