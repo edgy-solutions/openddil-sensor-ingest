@@ -6,3 +6,8 @@ workloads:
     image: openddil/sensor-ingest
     topics:
       - "${KAFKA_TOPIC:-ingress-dis-raw}"
+  # asterix_ingestor.py, the same image with another command; deployed by the chart only when enabled.
+  asterix-ingest:
+    image: openddil/sensor-ingest
+    topics:
+      - "${KAFKA_TOPIC:-ingress-asterix-raw}"

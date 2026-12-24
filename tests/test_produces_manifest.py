@@ -1,12 +1,18 @@
 """The code must produce exactly the topics produces.yaml lists.
 
-AST scan of the shipped modules at the repo root (the image copies *.py to /app and runs
-dis_ingestor.py, which is the one chart workload, `sensor-ingest`). Not scanned:
+AST scan of the shipped modules at the repo root (the image copies *.py to /app). Each module
+belongs to one manifest key, the workload whose entrypoint runs it, and each key is compared
+with its own modules' producer sites:
+  - asterix-ingest: asterix_ingestor.py, run by the chart's ASTERIX workload with another
+    command. It imports no sibling module, and reads the same KAFKA_TOPIC variable as
+    dis_ingestor.py with a different default;
+  - sensor-ingest: every other shipped module (dis_ingestor.py, the image CMD, and the
+    modules it imports).
+Not scanned:
   - tests/, tools/ (asterix_differential.py), examples/ -- the image does not run them;
-  - asterix_ingestor.py and dds_ingestor.py -- alternate entrypoints the image carries but
-    neither the image CMD nor the chart runs (see ALTERNATE_ENTRYPOINTS). If one is ever
-    deployed it needs its own manifest key (asterix reads the same KAFKA_TOPIC variable
-    with a different default).
+  - dds_ingestor.py -- an alternate entrypoint the image carries but neither the image CMD
+    nor the chart runs (see ALTERNATE_ENTRYPOINTS). If it is ever deployed it needs its own
+    manifest key and an ENTRYPOINT_KEYS entry.
 
 Producer call sites: `.send(`, `.send_and_wait(`, `.produce(`. There is no publish wrapper:
 `_publish` and `_produce_spooled` in dis_ingestor.py end in `.produce(`. The spool replay
@@ -28,7 +34,9 @@ import produces_manifest as pm  # noqa: E402
 MANIFEST = pm.load(ROOT / "produces.yaml")
 METHODS = {"send", "send_and_wait", "produce"}
 WRAPPERS: set[str] = set()
-ALTERNATE_ENTRYPOINTS = {"asterix_ingestor.py", "dds_ingestor.py"}
+ALTERNATE_ENTRYPOINTS = {"dds_ingestor.py"}
+ENTRYPOINT_KEYS = {"asterix_ingestor.py": "asterix-ingest"}
+DEFAULT_KEY = "sensor-ingest"
 ANNOTATION = re.compile(r"#\s*produces:\s*(.+?)\s*$")
 ENV = {}  # fixture env: every code default applies
 
@@ -48,10 +56,12 @@ def _env_template(call):
 
 
 def _scan(root: Path = ROOT):
-    templates, bad, sites = set(), [], {}
+    """-> ({manifest key: set of topic templates}, [unresolvable sites], {file: site count})"""
+    templates, bad, sites = {}, [], {}
     for path in sorted(root.glob("*.py")):
         if path.name in ALTERNATE_ENTRYPOINTS:
             continue
+        mine = templates.setdefault(ENTRYPOINT_KEYS.get(path.name, DEFAULT_KEY), set())
         src = path.read_text(encoding="utf-8")
         lines = src.splitlines()
         tree = ast.parse(src)
@@ -74,7 +84,7 @@ def _scan(root: Path = ROOT):
             span = lines[max(node.lineno - 2, 0):node.end_lineno]
             note = next((m.group(1).strip("\"'") for m in map(ANNOTATION.search, span) if m), None)
             if note:
-                templates.add(note)
+                mine.add(note)
                 continue
             kw = {k.arg: k.value for k in node.keywords}
             arg = kw.get("topic") or (node.args[0] if node.args else None)
@@ -86,7 +96,7 @@ def _scan(root: Path = ROOT):
             elif isinstance(arg, ast.Call):
                 got = _env_template(arg)
             if got:
-                templates.add(got)
+                mine.add(got)
             else:
                 bad.append(f"{path.name}:{node.lineno}")
     return templates, bad, sites
@@ -97,13 +107,27 @@ def test_code_produces_exactly_the_manifest():
     assert sites, "no producer call sites found: the scan is not looking at the code"
     assert not bad, ("unresolvable producer call sites (annotate with '# produces: <entry>'): "
                      + ", ".join(bad))
-    got = {pm.expand(t, ENV) for t in templates}
-    declared = {pm.expand(t, ENV) for w in MANIFEST.values() for t in w["topics"]}
-    msg = [f"manifest lists a topic the code does not produce: {t}" for t in sorted(declared - got)]
-    msg += [f"code produces a topic the manifest does not list: {t}" for t in sorted(got - declared)]
+    assert set(templates) == set(MANIFEST), (
+        f"scanned workloads {sorted(templates)} differ from the manifest's {sorted(MANIFEST)}")
+    msg = []
+    for key in sorted(MANIFEST):
+        got = {pm.expand(t, ENV) for t in templates[key]}
+        declared = {pm.expand(t, ENV) for t in MANIFEST[key]["topics"]}
+        msg += [f"{key}: manifest lists a topic the code does not produce: {t}"
+                for t in sorted(declared - got)]
+        msg += [f"{key}: code produces a topic the manifest does not list: {t}"
+                for t in sorted(got - declared)]
     assert not msg, "\n".join(msg)
 
 
+def test_each_workload_writes_only_its_own_raw_topic():
+    """The two entrypoints share the KAFKA_TOPIC variable; with it unset each must fall back
+    to its own topic, so a pod missing the env can never write the other format's topic."""
+    templates, _, _ = _scan()
+    assert {pm.expand(t, ENV) for t in templates["sensor-ingest"]} == {"ingress-dis-raw"}
+    assert {pm.expand(t, ENV) for t in templates["asterix-ingest"]} == {"ingress-asterix-raw"}
+
+
 def test_manifest_is_exactly_the_sensor_ingest_image():
-    assert set(MANIFEST) == {"sensor-ingest"}
+    assert set(MANIFEST) == {"sensor-ingest", "asterix-ingest"}
     assert {w["image"] for w in MANIFEST.values()} == {"openddil/sensor-ingest"}
