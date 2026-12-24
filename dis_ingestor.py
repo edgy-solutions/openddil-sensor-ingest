@@ -74,10 +74,12 @@ from opendis.dis7 import (
 
 from confluent_kafka import Producer, KafkaError, KafkaException
 from prometheus_client import Counter, Gauge, Histogram
+from prometheus_client.core import REGISTRY, CounterMetricFamily, GaugeMetricFamily
 from prometheus_client.exposition import MetricsHandler
 
 import assign
 import ready
+import sources
 import spool as spool_mod
 import stall
 
@@ -434,6 +436,67 @@ DIS_SPOOL_OLDEST_AGE = Gauge(
 )
 DIS_SPOOL_OLDEST_AGE.set_function(
     lambda: (_spool.oldest_age_s(time.time()) or 0.0) if _spool else 0.0)
+
+
+def _declared_sources(entity_filter, non_asset):  # noqa: ANN001, ANN202
+    """The sources this sidecar's settings name, or None when they name none.
+
+    Only an admit list names sources. A deny list, assignment rules or no
+    entity filter leaves every source "not declared": see sources.py.
+    """
+    admitted = entity_filter if isinstance(entity_filter, frozenset) else None
+    return sources.declared_sources(admitted, non_asset)
+
+
+# Who has been heard: a bounded table of (site, application) pairs. Counting
+# only. Nothing in the receive path reads it back, so it cannot drop, hold or
+# change a PDU. Served at scrape time by the collector below.
+DIS_SOURCES = sources.SourceTable(
+    _declared_sources(DIS_ADMITTED_ENTITY_IDS, DIS_NON_ASSET_SOURCES))
+DIS_SOURCE_NOTE_ERRORS = Counter(
+    "dis_source_note_errors_total",
+    "PDUs whose source could not be counted; the PDU went on as usual",
+)
+
+
+class _SourceCollector:
+    """Serves DIS_SOURCES at scrape time, so the receive loop pays for one
+    table update per PDU and makes no metric call."""
+
+    def collect(self):  # noqa: ANN201
+        snap = DIS_SOURCES.snapshot()
+        pdus = CounterMetricFamily(
+            "dis_source_pdus",
+            "PDUs that reached the source rule, by (site, application) of the "
+            "key entity id. declared: yes or no under an admit list, "
+            "not_declared when the sidecar names no sources",
+            labels=["source", "declared"])
+        first = GaugeMetricFamily(
+            "dis_source_first_seen_timestamp_seconds",
+            "When this source was first heard, seconds since the epoch",
+            labels=["source"])
+        last = GaugeMetricFamily(
+            "dis_source_last_seen_timestamp_seconds",
+            "When this source was last heard, seconds since the epoch",
+            labels=["source"])
+        overflow = CounterMetricFamily(
+            "dis_source_table_overflow",
+            "PDUs from a source the table had no room for",
+            labels=["declared"])
+        for row in snap.rows:
+            source = f"{row.site}:{row.app}"
+            pdus.add_metric([source, row.declared], row.count)
+            first.add_metric([source], row.first_seen)
+            last.add_metric([source], row.last_seen)
+        for state, count in sorted(snap.overflow.items()):
+            overflow.add_metric([state], count)
+        yield pdus
+        yield first
+        yield last
+        yield overflow
+
+
+REGISTRY.register(_SourceCollector())
 _shutdown = threading.Event()
 # Per-entity condition memory (arming, last emission, last health datum). In
 # process, so a restart forgets it -- see condition.py.
@@ -1167,9 +1230,21 @@ def _non_asset_source(site: int, app: int, kind: int | None = None) -> bool:
     return False
 
 
+def _note_source(site: int, app: int) -> None:
+    """Count one PDU from (site, app). Never raises: a fault in the table is
+    counted and the PDU goes on as usual."""
+    try:
+        DIS_SOURCES.observe(site, app, time.time())
+    except Exception:  # noqa: BLE001 - counting must never cost a PDU
+        DIS_SOURCE_NOTE_ERRORS.inc()
+
+
 def _source_dropped(entity_id, kind: int | None = None) -> bool:  # noqa: ANN001
-    """Source rule for a key EntityID; counts the drop. Runs before admit/deny."""
-    if _non_asset_source(int(entity_id.siteID), int(entity_id.applicationID), kind):
+    """Source rule for a key EntityID; counts the source, and the drop. Runs
+    before admit/deny."""
+    site, app = int(entity_id.siteID), int(entity_id.applicationID)
+    _note_source(site, app)
+    if _non_asset_source(site, app, kind):
         DIS_PDUS_FILTERED.labels(reason="non_asset_source").inc()
         return True
     return False
@@ -1559,6 +1634,7 @@ def _accept_resupply_received(
     if site_id is not None and int(urn.split(":")[1]) != site_id:
         DIS_PDUS_FILTERED.labels(reason="site").inc()
         return False
+    _note_source(int(urn.split(":")[1]), int(urn.split(":")[2]))
     if _non_asset_source(int(urn.split(":")[1]), int(urn.split(":")[2])):
         DIS_PDUS_FILTERED.labels(reason="non_asset_source").inc()
         return False
