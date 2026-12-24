@@ -119,7 +119,8 @@ AX_DATAGRAMS = Counter(
 )
 AX_RECORDS = Counter(
     "openddil_asterix_records_decoded_total",
-    "ASTERIX records decoded, by record category, counted only once their whole datagram has decoded",
+    "ASTERIX records decoded into envelopes, by record category, counted once their whole datagram has decoded"
+    " and before the publish; a failed delivery stops the decoder",
     ["category"],
 )
 AX_DECODE_ERRORS = Counter(
@@ -129,8 +130,8 @@ AX_DECODE_ERRORS = Counter(
 AX_UNKNOWN_CATEGORY = Counter(
     "openddil_asterix_unknown_category_total",
     "Non-empty data blocks the decoder returned no records for, by block category (no definition for the category,"
-    " or a body it could not read), and decoded records with no category, under \"none\"; counted only once the"
-    " whole datagram has decoded",
+    " or a body it could not read), and decoded records with no category, under \"none\"; counted once the"
+    " whole datagram has decoded and before the publish; a failed delivery stops the decoder",
     ["category"],
 )
 KAFKA_PUBLISH_ERRORS = Counter(
@@ -348,7 +349,8 @@ def decode_datagram(payload: bytes, parser_cls) -> list[dict]:
     The counters move only once the whole datagram has decoded. A decoder
     error on a later block raises out of here with nothing counted, so the
     decoded-records counter never counts records that are then dropped with
-    the datagram.
+    the datagram. The counts are taken before the publish: a record counted
+    here can still fail delivery, and a failed delivery stops the decoder.
     """
     envelopes = []
     record_no = 0
