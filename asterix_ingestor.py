@@ -446,8 +446,11 @@ def run() -> None:
             envelopes = decode_datagram(payload, parser_cls)
         except Exception as exc:  # noqa: BLE001
             # A malformed datagram must not take the listener down: a radar
-            # feed is not a trusted input, and one bad block should cost one
-            # record, not the sidecar.
+            # feed is not a trusted input. One bad block costs the whole
+            # datagram, every record in it and not only the block's own:
+            # the framing is checked before anything decodes, and a decoder
+            # error on any block raises out of decode_datagram with nothing
+            # published. It does not cost the sidecar.
             AX_DECODE_ERRORS.inc()
             logger.warning("Decode failed for %d-byte datagram: %s", len(payload), exc)
             continue
