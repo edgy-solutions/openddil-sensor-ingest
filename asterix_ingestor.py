@@ -119,7 +119,8 @@ AX_DATAGRAMS = Counter(
 )
 AX_RECORDS = Counter(
     "openddil_asterix_records_decoded_total",
-    "ASTERIX records successfully decoded",
+    "ASTERIX records decoded into envelopes, by record category, counted once their whole datagram has decoded"
+    " and before the publish; a failed delivery stops the decoder",
     ["category"],
 )
 AX_DECODE_ERRORS = Counter(
@@ -128,7 +129,9 @@ AX_DECODE_ERRORS = Counter(
 )
 AX_UNKNOWN_CATEGORY = Counter(
     "openddil_asterix_unknown_category_total",
-    "Records whose category has no mounted definition",
+    "Non-empty data blocks the decoder returned no records for, by block category (no definition for the category,"
+    " or a body it could not read), and decoded records with no category, under \"none\"; counted once the"
+    " whole datagram has decoded and before the publish; a failed delivery stops the decoder",
     ["category"],
 )
 KAFKA_PUBLISH_ERRORS = Counter(
@@ -334,18 +337,69 @@ def decode_datagram(payload: bytes, parser_cls) -> list[dict]:
     function directly against synthetic frames rather than standing up a
     socket. A datagram may carry several records; ASTERIX blocks are
     self-delimiting by the 3-byte header (CAT + 2-byte length).
+
+    Each block goes to the decoder on its own. asterix4py 1.0.6 takes the
+    category of every block from the first octet of what it is given, so a
+    whole datagram handed to it in one call is read entirely as its first
+    block's category: a leading block it has no definition for (CAT034, say)
+    hides the blocks after it, and a later block is decoded with the wrong
+    grammar. The framing is checked for the whole datagram before anything
+    is decoded, so a badly framed datagram yields no records at all.
+
+    The counters move only once the whole datagram has decoded. A decoder
+    error on a later block raises out of here with nothing counted, so the
+    decoded-records counter never counts records that are then dropped with
+    the datagram. The counts are taken before the publish: a record counted
+    here can still fail delivery, and a failed delivery stops the decoder.
     """
-    result = parser_cls(payload).get_result()
-    # asterix4py returns {record_no: {...}}; ordering is the wire order.
     envelopes = []
-    for idx, (_, rec) in enumerate(sorted(result.items(), key=lambda kv: str(kv[0]))):
-        cat = rec.get("cat")
-        if cat is None:
-            AX_UNKNOWN_CATEGORY.labels(category="none").inc()
+    record_no = 0
+    decoded: dict[str, int] = {}
+    unknown: dict[str, int] = {}
+    for cat, block in _split_blocks(payload):
+        if len(block) == 3:
+            continue  # a block with no records
+        result = parser_cls(block).get_result()
+        if not result:
+            # Records the decoder has no definition for: it skips the block.
+            unknown[str(cat)] = unknown.get(str(cat), 0) + 1
             continue
-        AX_RECORDS.labels(category=str(cat)).inc()
-        envelopes.append(_envelope(rec, idx))
+        # asterix4py returns {record_no: {...}}, numbered in wire order.
+        for _, rec in sorted(result.items(), key=lambda kv: int(kv[0])):
+            idx, record_no = record_no, record_no + 1
+            rec_cat = rec.get("cat")
+            if rec_cat is None:
+                unknown["none"] = unknown.get("none", 0) + 1
+                continue
+            envelopes.append(_envelope(rec, idx))
+            decoded[str(rec_cat)] = decoded.get(str(rec_cat), 0) + 1
+    for label, n in unknown.items():
+        AX_UNKNOWN_CATEGORY.labels(category=label).inc(n)
+    for label, n in decoded.items():
+        AX_RECORDS.labels(category=label).inc(n)
     return envelopes
+
+
+def _split_blocks(payload: bytes) -> list[tuple[int, bytes]]:
+    """Split a datagram into (category, block) pairs, header included.
+
+    The length octets count the three header octets. Raises ValueError when
+    a header is cut short, declares less than its own three octets, or runs
+    past the end of the datagram. The message gives offsets and lengths
+    only, never the bytes.
+    """
+    blocks = []
+    p, n = 0, len(payload)
+    while p < n:
+        if n - p < 3:
+            raise ValueError(f"block header cut short at offset {p} of {n}")
+        length = int.from_bytes(payload[p + 1:p + 3], "big")
+        if length < 3 or p + length > n:
+            raise ValueError(
+                f"block at offset {p} declares length {length}; {n - p} octets remain")
+        blocks.append((payload[p], payload[p:p + length]))
+        p += length
+    return blocks
 
 
 def _open_socket() -> socket.socket:
@@ -392,8 +446,11 @@ def run() -> None:
             envelopes = decode_datagram(payload, parser_cls)
         except Exception as exc:  # noqa: BLE001
             # A malformed datagram must not take the listener down: a radar
-            # feed is not a trusted input, and one bad block should cost one
-            # record, not the sidecar.
+            # feed is not a trusted input. One bad block costs the whole
+            # datagram, every record in it and not only the block's own:
+            # the framing is checked before anything decodes, and a decoder
+            # error on any block raises out of decode_datagram with nothing
+            # published. It does not cost the sidecar.
             AX_DECODE_ERRORS.inc()
             logger.warning("Decode failed for %d-byte datagram: %s", len(payload), exc)
             continue
