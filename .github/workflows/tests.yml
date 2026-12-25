@@ -9,6 +9,20 @@ on:
     branches: [ "master" ]
 
 jobs:
+  # Pure: the source table imports only the standard library, and its test
+  # reads the service's source without importing it. It is its own job, so it
+  # needs nothing installed but pytest.
+  source-table:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: pip install pytest
+      - name: source table
+        run: python -m pytest -q tests/test_sources.py
   pytest:
     runs-on: ubuntu-latest
     steps:
