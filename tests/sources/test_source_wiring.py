@@ -217,7 +217,10 @@ def test_an_admit_list_names_its_sources_and_the_non_asset_ones():
 
 def _no_compare_filters():
     deny = dis_ingestor._build_entity_filter("", "dis:1:1:1,dis:1:1:2")
-    rules = dis_ingestor._build_entity_filter("", "", _rules.RULES_JSON, "edge-b")
+    # The rules parser needs this edge's identity; name one here so the case
+    # does not lean on a default in the module.
+    with mock.patch.object(dis_ingestor, "OPENDDIL_EDGE_ID", "edge-a"):
+        rules = dis_ingestor._build_entity_filter("", "", _rules.RULES_JSON, "edge-b")
     assert isinstance(deny, dis_ingestor.DenyFilter)
     assert isinstance(rules, assign.AssignmentFilter)
     return {"deny_list": deny, "assignment_rules": rules, "no_filter": None}
